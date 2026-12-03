@@ -1,0 +1,197 @@
+# Example (Preview, not deployed yet): a NIM LLM that keeps its KV cache in Tensormesh
+# (LMCache), so prefixes computed by one NIM pod are reused by others, across nodes.
+# NVIDIA doesn't support this on NIM. See README.md next to this file for the why,
+# what was checked, the open items and the supported alternatives (vLLM, Dynamo).
+#
+# Two charts: the NIM Operator, and Open WebUI carrying a NIMCache + NIMService in
+# extraResources (a Blueprint only lists Helm charts).
+#
+# Versions are a matched set: LMCache's compiled ops link libtorch, so lmcache must
+# be built for the NIM's torch, and must equal the Tensormesh engine's version.
+#   NIM llama-3.1-8b-instruct 2.1.6: vLLM commit 5df63a72 (torch 2.13.0), Python 3.12
+#   lmcache 0.5.6: built for torch 2.13.0; Tensormesh engine 0.5.6 (operator 1.0.7)
+# NIM 2.1.7 is built on vLLM 0.33.0 (torch 2.14.0): it needs lmcache >= 0.5.7,
+# which Tensormesh doesn't support yet (2026-12-03).
+#
+# What's added to the NIMService, and why:
+#
+#   initContainers.install-lmcache: NIMService has no volumes/volumeMounts, but the
+#     operator (3.1.2) mounts the model store (/model-store, the NIMCache PVC) in
+#     every init container, and the NIM container mounts it too. The init container
+#     pip-installs lmcache into /model-store/.aif-lmcache/site (once; a stamp file
+#     skips it on restarts) and writes a sitecustomize.py that *appends* that folder
+#     to sys.path: the NIM's own torch, numpy, transformers and vLLM always win, only
+#     what's missing comes from there. lmcache goes in with --no-deps, then its
+#     dependencies except torch/transformers/pytest/setuptools (already in the NIM).
+#   env PYTHONPATH: makes the NIM's Python load that sitecustomize.py.
+#   env PYTHONHASHSEED=0: the same prefix must hash to the same cache key in every
+#     pod (Tensormesh sets it on vLLM pods).
+#   args: vLLM flags as container args (NIM's docs prefer them to
+#     NIM_PASSTHROUGH_ARGS; the image's entrypoint, /opt/nim/start_server.sh, stays).
+#     --kv-transfer-config attaches vLLM to the Tensormesh engine through LMCache's
+#     MP connector (JSON from Tensormesh's docs, isolated IPC: the NIM pod's own
+#     /dev/shm is enough, no hostIPC); --no-enable-prefix-caching as in their sample.
+#   storage.readOnly: false: the init container writes into the model store.
+#
+# Not in this Blueprint: the Tensormesh engine. Install it with Tensormesh's Helm
+# chart (release set lm-v0.5.6_op-v1.0.7_ch-1.0.1) and put its Service in
+# lmcache.mp.host below.
+apiVersion: ai-factory.suse.com/v1alpha1
+kind: Blueprint
+metadata:
+  name: nim-lmcache-tensormesh-0-1-0
+  labels:
+    ai-factory.suse.com/blueprint-name: nim-lmcache-tensormesh
+    ai-factory.suse.com/blueprint-version: 0.1.0
+spec:
+  source: Nvidia
+  displayName: Llama 3.1 8B Instruct NIM with Tensormesh KV cache (Preview)
+  version: 0.1.0
+  description: |
+    Preview, not deployed yet. A Llama 3.1 8B Instruct NIM (NIM Operator) whose KV cache lives in Tensormesh
+    (LMCache), shared across NIM pods and nodes, with Open WebUI in front. NVIDIA doesn't support external KV caches
+    on NIM: lmcache is added by an init container through the model store.
+
+    Prerequisites: an NVIDIA GPU with the GPU Operator, a default StorageClass (80 Gi), the NGC API key set in SUSE AI
+    Factory, a Tensormesh engine 0.5.6 reachable from the cluster, and PyPI (or a mirror) reachable from the GPU nodes.
+  components:
+  - chartRepo: nvidia
+    chartName: k8s-nim-operator
+    chartVersion: 3.1.2
+    vendor: nvidia
+    releaseName: nim-operator
+    values: {}
+  - chartRepo: application-collection
+    chartName: open-webui
+    chartVersion: 8.19.1
+    vendor: nvidia
+    releaseName: open-webui
+    values:
+      fullnameOverride: open-webui
+      ollama:
+        enabled: false
+      ollamaUrls: []
+      pipelines:
+        enabled: false
+      websocket:
+        enabled: false
+        redis:
+          enabled: false
+      extraEnvVars:
+      - name: ENABLE_OLLAMA_API
+        value: 'False'
+      - name: ENABLE_OPENAI_API
+        value: 'True'
+      - name: OPENAI_API_BASE_URLS
+        value: http://meta-llama-3-1-8b-instruct:8000/v1
+      - name: WEBUI_AUTH
+        value: 'False'
+      persistence:
+        enabled: true
+        accessModes:
+        - ReadWriteOnce
+        size: 5Gi
+      service:
+        type: ClusterIP
+        port: 80
+        containerPort: 8080
+      extraResources:
+      # Downloads the model from NGC once, onto a PVC the NIMService mounts at
+      # /model-store. lmcache is installed into the same PVC (~0.8 GB more).
+      - apiVersion: apps.nvidia.com/v1alpha1
+        kind: NIMCache
+        metadata:
+          name: meta-llama-3-1-8b-instruct
+        spec:
+          source:
+            ngc:
+              modelPuller: nvcr.io/nim/meta/llama-3.1-8b-instruct:2.1.6
+              pullSecret: ngc-secret
+              authSecret: ngc-api
+              model:
+                engine: vllm
+                tensorParallelism: '1'
+          storage:
+            pvc:
+              create: true
+              size: 80Gi
+              volumeAccessMode: ReadWriteOnce
+      - apiVersion: apps.nvidia.com/v1alpha1
+        kind: NIMService
+        metadata:
+          name: meta-llama-3-1-8b-instruct
+        spec:
+          image:
+            repository: nvcr.io/nim/meta/llama-3.1-8b-instruct
+            tag: '2.1.6'
+            pullPolicy: IfNotPresent
+            pullSecrets:
+            - ngc-secret
+          authSecret: ngc-api
+          storage:
+            readOnly: false
+            nimCache:
+              name: meta-llama-3-1-8b-instruct
+              profile: ''
+          initContainers:
+          - name: install-lmcache
+            image:
+              repository: registry.suse.com/bci/python
+              tag: '3.13'
+              pullPolicy: IfNotPresent
+            env:
+            # Must equal the Tensormesh engine's version and be built for the
+            # NIM's torch (see the header).
+            - name: LMCACHE_VERSION
+              value: 0.5.6
+            # The NIM image's Python. pip picks wheels for it, whatever Python
+            # this init container runs.
+            - name: NIM_PYTHON
+              value: '3.12'
+            - name: HOME
+              value: /tmp
+            command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              root=/model-store/.aif-lmcache
+              want="lmcache-$LMCACHE_VERSION-py$NIM_PYTHON"
+              if [ "$(cat "$root/version" 2>/dev/null || true)" = "$want" ]; then
+                echo "$want already in $root"; exit 0
+              fi
+              rm -rf "$root/site.new"; mkdir -p "$root/boot"
+              pip() { python3 -m pip install --no-cache-dir --disable-pip-version-check \
+                --target "$root/site.new" --python-version "$NIM_PYTHON" --only-binary=:all: "$@"; }
+              pip --no-deps "lmcache==$LMCACHE_VERSION"
+              # lmcache's dependencies minus torch, transformers, pytest and
+              # setuptools (already in the NIM image).
+              pip aiofile aiofiles blake3 aiohttp awscrt cryptography cufile-python \
+                fastapi httpx 'huggingface_hub>=1.5.0' msgspec 'numpy<=2.2.6' numba nvtx \
+                'opentelemetry-api>=1.20.0,<=1.40.0' 'opentelemetry-sdk>=1.20.0' \
+                'opentelemetry-exporter-otlp>=1.20.0' 'opentelemetry-exporter-prometheus>=0.50b0,<=0.61b0' \
+                'prometheus_client>=0.18.0,<=0.24.1' psutil py-cpuinfo pyyaml 'pyzmq>=25.0.0' \
+                'grpcio>=1.78.0' 'grpcio-observability==1.78.0' 'protobuf>=6.31.1,<7' redis safetensors \
+                sortedcontainers uvicorn httptools cachetools google-api-core google-cloud-bigtable \
+                cupy-cuda13x 'cuda-python>=13,<14'
+              rm -rf "$root/site"; mv "$root/site.new" "$root/site"
+              printf 'import sys\nsys.path.append("%s/site")\n' "$root" > "$root/boot/sitecustomize.py"
+              echo "$want" > "$root/version"
+              echo "installed $want into $root"
+          env:
+          - name: PYTHONPATH
+            value: /model-store/.aif-lmcache/boot
+          - name: PYTHONHASHSEED
+            value: '0'
+          # Tensormesh engine Service: change lmcache.mp.host/port to yours.
+          args:
+          - --no-enable-prefix-caching
+          - --kv-transfer-config
+          - '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_connector_extra_config":{"lmcache.mp.host":"tcp://tensormesh-platform-default-engine.tensormesh-platform.svc.cluster.local","lmcache.mp.port":"5555","lmcache.mp.isolated_ipc":true}}'
+          resources:
+            limits:
+              nvidia.com/gpu: 1
+          expose:
+            service:
+              type: ClusterIP
+              port: 8000
